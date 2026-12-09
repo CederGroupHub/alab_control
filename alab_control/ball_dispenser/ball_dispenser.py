@@ -24,7 +24,10 @@ class BallDispenser(BaseArduinoDevice):
     """
 
     EMPTY_TIMEOUT = 120  # hard cap across a multi-ball request
-    PER_BALL_TIMEOUT = 15  # seconds allowed per requested ball before we force-stop
+    PER_BALL_TIMEOUT = 5  # seconds allowed per requested ball before we force-stop
+    # Safety cap if IR never counts. Prefer sensor stop; keep this long enough for a
+    # normal one-ball drop, short enough to limit hopper dump if IR fails again.
+    ONE_BALL_MAX_RUN_S = 8.0
     ENDPOINTS = {
         "start": "/start",
         "change_number": "/change",
@@ -40,6 +43,10 @@ class BallDispenser(BaseArduinoDevice):
         The Arduino only stops when its IR sensor counts ``n`` balls. It also
         keeps whatever count was last set on the board (default 8). This always
         sets the count first, then force-stops if the sensor never reports done.
+
+        For ``n == 1``, a short max run time is used and a timed force-stop is
+        treated as success (not empty): a broken IR must not keep the motor on
+        or trigger RecoverPowder's refill-and-retry loop (which dumps more balls).
         """
         if not 1 <= n <= 100:
             raise ValueError("n must be between 1 and 100")
@@ -50,7 +57,16 @@ class BallDispenser(BaseArduinoDevice):
             logger.warning("Could not read dispenser state before start: %s", exc)
             already_running = False
         if already_running:
-            raise RuntimeError("Dispenser is still running")
+            # Clear a stuck run before starting a new request.
+            logger.warning("Dispenser was still running; sending /stop before dispense")
+            self.stop()
+            time.sleep(0.3)
+            try:
+                already_running = self.get_state() == BallDispenserState.RUNNING
+            except Exception:
+                already_running = False
+            if already_running:
+                raise RuntimeError("Dispenser is still running")
 
         self.change_number(n)
         self.send_request(
@@ -62,7 +78,10 @@ class BallDispenser(BaseArduinoDevice):
         )
         logger.info("%s Dispensing %s ball(s)", self.get_current_time(), n)
         start_time = time.time()
-        timeout = min(self.PER_BALL_TIMEOUT * n, self.EMPTY_TIMEOUT)
+        if n == 1:
+            timeout = self.ONE_BALL_MAX_RUN_S
+        else:
+            timeout = min(self.PER_BALL_TIMEOUT * n, self.EMPTY_TIMEOUT)
 
         while True:
             try:
@@ -74,6 +93,13 @@ class BallDispenser(BaseArduinoDevice):
                 return
             if time.time() - start_time > timeout:
                 self.stop()
+                if n == 1:
+                    logger.warning(
+                        "Ball dispenser IR did not report done within %.1fs; "
+                        "forced stop (assuming one ball dispensed).",
+                        timeout,
+                    )
+                    return
                 raise EmptyError("Dispenser is empty")
             time.sleep(0.2)
 

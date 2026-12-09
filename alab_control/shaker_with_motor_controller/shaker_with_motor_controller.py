@@ -52,10 +52,12 @@ class ShakerWMC(BaseArduinoDevice):
 
     FREQUENCY = 51  # the frequency of the shaker
 
-    # Extra /more retract steps after FSR stop — matches cycle_shaker_ignore_force
-    # default (2). Used by grip_for_shake / close_gripper_and_shake so every
-    # AlabOS shake path clamps as tightly as the manual cycle scripts.
-    DEFAULT_TIGHTEN_STEPS = 2
+    # One extra /more step past the old default of 2. A force stop at mag 1247
+    # then reaches about 1202, still above the floor. Used by every AlabOS grip.
+    DEFAULT_TIGHTEN_STEPS = 3
+    # One 15 us step tighter than the old 1200 floor. A close that never trips
+    # the force sensor holds here instead of being refused at 1200.
+    MAG_MIN_US = 1185
 
     # FSR is ~1000 unloaded. Arduino may stop close on a small relative drop
     # (FORCE_DROP_DELTA) well above the old Python absolute limit of 200, which
@@ -66,6 +68,7 @@ class ShakerWMC(BaseArduinoDevice):
         "close gripper": "/gripper-close",
         "open gripper": "/gripper-open",
         "tighten gripper": "/more",
+        "set mag min": "/magmin/",
         "state": "/state",
         "reset": "/reset",
     }
@@ -75,6 +78,41 @@ class ShakerWMC(BaseArduinoDevice):
         self.motor_controller = MotorController(dt=0.1)
         self.motor_controller.set_controller(kp, ki, kd, integral_contribution_limit)
         self.stop_event = threading.Event()  # Stop event for clean shutdown
+        # Optional force-feedback trace. When active (start_trace called), every
+        # get_state() poll is recorded with a phase label. This is OFF by default
+        # and never changes motion; it only observes the /state replies the close/
+        # tighten/shake loops already make, so the recorded trajectory matches
+        # exactly what the firmware did. The caller (e.g. the AlabOS Shaker device)
+        # decides where/if to persist the rows returned by stop_trace().
+        self._trace_rows: list | None = None
+        self._trace_phase: str = ""
+
+    def start_trace(self):
+        """Begin recording every get_state() poll until stop_trace()."""
+        self._trace_rows = []
+        self._trace_phase = ""
+
+    def set_trace_phase(self, phase: str):
+        """Label subsequent recorded polls (e.g. 'closing', 'tighten', 'shaking')."""
+        self._trace_phase = phase
+
+    def stop_trace(self) -> list:
+        """Stop recording and return the collected rows (possibly empty)."""
+        rows = self._trace_rows or []
+        self._trace_rows = None
+        self._trace_phase = ""
+        return rows
+
+    def _record_state(self, response):
+        if self._trace_rows is None or not isinstance(response, dict):
+            return
+        row = {
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
+            "unix_s": f"{time.time():.3f}",
+            "phase": self._trace_phase,
+        }
+        row.update({str(k): v for k, v in response.items()})
+        self._trace_rows.append(row)
 
     def get_state(self):
         """
@@ -110,6 +148,7 @@ class ShakerWMC(BaseArduinoDevice):
                 time.sleep(wait)
                 continue
             time.sleep(1)
+            self._record_state(response)
             return response
 
     def is_gripper_closed(self) -> bool:
@@ -130,6 +169,7 @@ class ShakerWMC(BaseArduinoDevice):
         near-unloaded force readings. When False, wait for CLOSE then return
         even if the FSR trip never happened (so shaking can still run).
         """
+        self.set_trace_phase("closing")
         state = self.get_state()
         if SystemState(state["system_status"]) == SystemState.ERROR:
             logger.warning(
@@ -196,11 +236,12 @@ class ShakerWMC(BaseArduinoDevice):
 
         Requires the sep15+ Arduino sketch that exposes GET /more. One step is a
         small extra squeeze past the force trip; firmware caps pending at 20.
-        Default steps = DEFAULT_TIGHTEN_STEPS (2), matching cycle_shaker scripts.
+        Default steps = DEFAULT_TIGHTEN_STEPS (3), one step past the old default of 2.
         """
         if steps is None:
             steps = self.DEFAULT_TIGHTEN_STEPS
         steps = max(1, min(int(steps), 20))
+        self.set_trace_phase("tighten")
         logger.info(
             f"{self.get_current_time()} Tightening gripper by {steps} extra step(s)"
         )
@@ -234,15 +275,30 @@ class ShakerWMC(BaseArduinoDevice):
         """
         Standard AlabOS shake grip: close jaws, then /more tighten.
 
-        Matches example/cycle_shaker_ignore_force.py (check_force=False,
-        tighten_steps=DEFAULT_TIGHTEN_STEPS). Arduino FSR still stops the
+        Closes to the 1185 us floor, then DEFAULT_TIGHTEN_STEPS extra /more
+        steps (3, one past the old default of 2). Arduino FSR still stops the
         close; Python does not abort on soft force / ERROR after close.
         """
         if tighten_steps is None:
             tighten_steps = self.DEFAULT_TIGHTEN_STEPS
+        self._set_mag_min(self.MAG_MIN_US)
         self.close_gripper(check_force=check_force)
         time.sleep(1)
         return self.tighten_gripper(steps=tighten_steps)
+
+    def _set_mag_min(self, mag_min_us: int) -> None:
+        """Set the firmware close floor. A power cycle restores the flashed default."""
+        try:
+            self.send_request(
+                f"{self.ENDPOINTS['set mag min']}{int(mag_min_us)}",
+                suppress_error=True,
+                timeout=5,
+                max_retries=2,
+            )
+        except Exception as exc:
+            logger.warning(
+                f"{self.get_current_time()} Could not set magMin to {mag_min_us}: {exc}"
+            )
 
     def open_gripper(self, check_force: bool = True):
         """
@@ -251,6 +307,7 @@ class ShakerWMC(BaseArduinoDevice):
         When check_force is False, wait for OPEN (or ERROR) and return without
         validating the unloaded force reading.
         """
+        self.set_trace_phase("opening")
         state = self.get_state()
         if SystemState(state["system_status"]) == SystemState.ERROR:
             logger.warning(
@@ -301,6 +358,7 @@ class ShakerWMC(BaseArduinoDevice):
             ignore_arduino_error: if True, never abort on Arduino ERROR (use when
                 shaking after a close that may not have hit the FSR trip).
         """
+        self.set_trace_phase("shaking")
         self.stop_event.clear()
         generator = DiscreteSpeedProfileGenerator(
             acceleration=30.0,

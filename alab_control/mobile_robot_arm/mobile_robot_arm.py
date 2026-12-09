@@ -42,14 +42,26 @@ class MRAState(Enum):
 
 
 #: Controller states, as reported by http://<ip>:8082/v2/status. See
-#: https://docs.alabos.com/alabOS/api/mobile-robot-arm/. Anything not listed here is treated as an
-#: error, because acting on a state the driver does not understand is worse than stopping.
-IDLE_STATES = {"Idle", "Ready"}
-RUNNING_STATES = {"Executing", "Finishing Execution"}
+#: https://docs.alabos.com/alabOS/api/mobile-robot-arm/. Transitional states such as
+#: "Stopping Execution" are in progress, not faults. Anything not listed here is still
+#: treated as an error, because acting on a state the driver does not understand is worse
+#: than stopping.
+IDLE_STATES = {"Idle", "Ready", "No Program"}
+RUNNING_STATES = {
+    "Executing",
+    "Finishing Execution",
+    "Stopping Execution",
+    "Loading Program",
+    "Pausing Execution",
+    "Running",
+}
 SAFEGUARD_STATES = {"Safeguard Stop Active"}
 #: "Entity Error Active" is what the controller reports when a component it owns -- typically the
 #: manipulator failing its healthcheck -- is faulted.
 ERROR_STATES = {"Execution Error Active", "Emergency Stop Active", "Entity Error Active"}
+#: A person has the controller. An unattended run cannot continue, but this is not a
+#: latched execution error and it is not fixed by editing BasePosition.
+ATTENDED_STATES = {"Paused", "Joystick Active"}
 
 
 def ability_cell_snapshot(ip: str) -> dict:
@@ -187,21 +199,22 @@ class MobileRobotArm():
         #     "message": ""
         # }
         response = self.request_status()
-        state = response["state"]
-        if state == "Idle" or state == "Ready":
-            return MRAState.IDLE, response["message"]
-        elif state == "Executing":
-            return MRAState.RUNNING, response["message"]
-        elif state == "Execution Error Active":
-            return MRAState.ERROR, response["message"]
-        elif state == "Finishing Execution":
-            return MRAState.RUNNING, response["message"]
-        elif state == "Emergency Stop Active":
-            return MRAState.ERROR, response["message"]
-        elif state == "Safeguard Stop Active":
-            return MRAState.SAFEGUARD_STOP, response["message"]
-        else:
-            return MRAState.ERROR, f"Unknown state: {state}. Please check the API documentation for the full list of states."
+        state = response.get("state") or ""
+        message = response.get("message") or ""
+        if state in IDLE_STATES:
+            return MRAState.IDLE, message
+        if state in RUNNING_STATES:
+            return MRAState.RUNNING, message
+        if state in SAFEGUARD_STATES:
+            return MRAState.SAFEGUARD_STOP, message
+        if state in ERROR_STATES:
+            return MRAState.ERROR, message
+        if state in ATTENDED_STATES:
+            return MRAState.ERROR, state if not message else f"{state}: {message}"
+        return (
+            MRAState.ERROR,
+            f"Unknown state: {state}. Please check the API documentation for the full list of states.",
+        )
         
     @retry_request(max_retries=3, timeout=10)
     def acknowledge_error(self):

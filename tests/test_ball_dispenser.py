@@ -40,7 +40,32 @@ def test_dispense_balls_sets_count_before_start(dispenser, monkeypatch):
     assert "/stop" not in calls
 
 
-def test_dispense_balls_stops_when_sensor_never_finishes(dispenser, monkeypatch):
+def test_dispense_one_ball_force_stops_without_empty_error(dispenser, monkeypatch):
+    """Broken IR must not dump balls for 15s or trigger RecoverPowder refill retries."""
+    clock = {"now": 0.0}
+    calls = []
+
+    def send_request(endpoint, **_kwargs):
+        calls.append(endpoint)
+        if endpoint == "/state":
+            if clock["now"] == 0.0 and "/start" not in calls:
+                return {"state": "STOPPED"}
+            clock["now"] += dispenser.ONE_BALL_MAX_RUN_S / 5
+            return {"state": "RUNNING"}
+        return {"status": "success"}
+
+    monkeypatch.setattr(dispenser, "send_request", send_request)
+    monkeypatch.setattr(time, "time", lambda: clock["now"])
+
+    dispenser.dispense_balls(1)
+
+    assert "/change?n=1" in calls
+    assert "/stop" in calls
+
+
+def test_dispense_many_balls_raises_empty_when_sensor_never_finishes(
+    dispenser, monkeypatch
+):
     clock = {"now": 0.0}
     calls = []
 
@@ -57,9 +82,9 @@ def test_dispense_balls_stops_when_sensor_never_finishes(dispenser, monkeypatch)
     monkeypatch.setattr(time, "time", lambda: clock["now"])
 
     with pytest.raises(EmptyError):
-        dispenser.dispense_balls()
+        dispenser.dispense_balls(3)
 
-    assert "/change?n=1" in calls
+    assert "/change?n=3" in calls
     assert "/stop" in calls
 
 

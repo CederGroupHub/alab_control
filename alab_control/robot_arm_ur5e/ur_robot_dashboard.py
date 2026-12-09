@@ -83,6 +83,8 @@ class URRobotDashboard:
             timeout: timeout time in sec
         """
         # set up socket connection
+        self._ip = ip
+        self._timeout = timeout
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._socket.settimeout(timeout)
         self._socket.connect((ip, 29999))
@@ -95,6 +97,75 @@ class URRobotDashboard:
 
     def close(self):
         self._socket.close()
+
+    @staticmethod
+    def _response_needs_new_session(response: str) -> bool:
+        """True when UR rejected a command until port 29999 is opened again.
+
+        The controller returns this both when the pendant is not in Remote
+        Control and when this socket was connected before Remote was enabled.
+        ``is in remote control`` can already read true in the second case.
+        """
+        text = (response or "").lower()
+        return (
+            "reconnect to port 29999" in text
+            or "not allowed due to safety reasons" in text
+        )
+
+    def reconnect(self) -> None:
+        """Replace the dashboard socket with a new session on port 29999."""
+        self._mutex_lock.acquire()
+        try:
+            ip = getattr(self, "_ip", None)
+            timeout = getattr(self, "_timeout", None)
+            if ip is None:
+                try:
+                    ip = self._socket.getpeername()[0]
+                except OSError:
+                    ip = None
+            if timeout is None:
+                try:
+                    timeout = self._socket.gettimeout()
+                except OSError:
+                    timeout = 5
+            try:
+                self._socket.close()
+            except OSError:
+                pass
+            if not ip:
+                raise URRobotError(
+                    "Cannot reconnect the dashboard: robot IP is unknown."
+                )
+            timeout = 5 if timeout is None else timeout
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(timeout)
+            sock.connect((ip, 29999))
+            time.sleep(0.1)
+            try:
+                sock.settimeout(1)
+                sock.recv(2048)
+            except OSError:
+                pass
+            sock.settimeout(timeout)
+            self._socket = sock
+            self._ip = ip
+            self._timeout = timeout
+        finally:
+            self._mutex_lock.release()
+
+    def _send_allowing_one_reconnect(self, command: str) -> str:
+        """Send ``command``, and retry once on a fresh socket if UR demands it."""
+        response = self.send_cmd(command)
+        if not self._response_needs_new_session(response):
+            return response
+        logger.warning(
+            "Dashboard rejected %r until port 29999 is reconnected; retrying once.",
+            command.split()[0],
+        )
+        self.reconnect()
+        if not self.is_remote_mode():
+            raise URRobotError("The robot arm should be in remote mode.")
+        return self.send_cmd(command)
 
     def send_cmd(self, cmd: str) -> str:
         """
@@ -250,7 +321,7 @@ class URRobotDashboard:
         if not self.is_remote_mode():
             raise URRobotError("The robot arm should be in remote mode.")
         program_path = PREDEFINED_PROGRAM.get(name, name)
-        response = self.send_cmd("load {}".format(program_path))
+        response = self._send_allowing_one_reconnect("load {}".format(program_path))
         try:
             self._raise_for_unexpected_prefix(response, "Loading program")
         except URRobotError as e:
@@ -268,7 +339,7 @@ class URRobotDashboard:
         """
         if not self.is_remote_mode():
             raise URRobotError("The robot arm should be in remote mode.")
-        response = self.send_cmd("play")
+        response = self._send_allowing_one_reconnect("play")
         try:
             self._raise_for_unexpected_prefix(response, "Starting program")
         except URRobotError as e:

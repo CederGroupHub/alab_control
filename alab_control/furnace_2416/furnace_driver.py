@@ -331,7 +331,10 @@ class FurnaceController(FurnaceRegister):
                 self["Operator.SP.Hbkdis"] = 1
         except Exception as exc:  # noqa: BLE001
             logger.warning("Could not clear program holdback before play: %s", exc)
-        if self.is_running():
+        # A hot chamber is not a running program. is_running() stays true above
+        # the safety temperature after the heat is off, and that must not block
+        # starting a new ramp from the current temperature.
+        if self.program_mode in {ProgramMode.RUN, ProgramMode.HOLD, ProgramMode.HOLDBACK}:
             raise FurnaceError("A program is still running")
         self.program_mode = ProgramMode.RUN
         logger.info("Current program starts to run")
